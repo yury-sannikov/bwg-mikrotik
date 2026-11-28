@@ -1,7 +1,8 @@
-# Build image with GO
-FROM --platform=linux/amd64 golang:alpine AS build-linux-amd64
-FROM --platform=linux/arm/v7 golang:alpine AS build-linux-armv7
-FROM --platform=linux/arm64 golang:alpine AS build-linux-arm64
+# Build image with GO. The release workflow passes GO_VERSION.
+ARG GO_VERSION=1.26.11
+FROM --platform=linux/amd64 golang:${GO_VERSION}-alpine AS build-linux-amd64
+FROM --platform=linux/arm/v7 golang:${GO_VERSION}-alpine AS build-linux-armv7
+FROM --platform=linux/arm64 golang:${GO_VERSION}-alpine AS build-linux-arm64
 FROM --platform=linux/arm/v5 debian:trixie-slim AS build-linux-armv5
 
 FROM build-${TARGETOS}-${TARGETARCH}${TARGETVARIANT} AS build
