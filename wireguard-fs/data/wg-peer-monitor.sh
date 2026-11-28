@@ -121,6 +121,7 @@ report_endpoint_metrics() {
     TX_RANK=$7
     RX_BYTES=$8
     TX_BYTES=$9
+    EFFECTIVE_WEIGHT=${10}
 
     DIR=$(direction_to_metric "$DIRECTION_RAW")
     EP_TOKEN=$(endpoint_to_metric_token "$ENDPOINT")
@@ -134,6 +135,9 @@ report_endpoint_metrics() {
     report_metric "$TX_RANK" "${MON_BASE_NAME}_${METRIC_STEM}_tx_rank" "${METRIC_STEM} TX Rank" "" "\"state_class\":\"measurement\",\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
     report_metric "$RX_BYTES" "${MON_BASE_NAME}_${METRIC_STEM}_rx_bytes" "${METRIC_STEM} RX Bytes" "B" "\"state_class\":\"measurement\",\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
     report_metric "$TX_BYTES" "${MON_BASE_NAME}_${METRIC_STEM}_tx_bytes" "${METRIC_STEM} TX Bytes" "B" "\"state_class\":\"measurement\",\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
+    if [ "$EFFECTIVE_WEIGHT" != "-1" ]; then
+        report_metric "$EFFECTIVE_WEIGHT" "${MON_BASE_NAME}_${METRIC_STEM}_effective_weight" "${METRIC_STEM} Effective Weight" "" "\"state_class\":\"measurement\",\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
+    fi
 }
 
 process_wg_peer() {
@@ -159,7 +163,8 @@ process_wg_peer() {
           (.avg_loss_per_1000 // -1),
           (.tx_rank // -1),
           (.rx_bytes // -1),
-          (.tx_bytes // -1)
+          (.tx_bytes // -1),
+          (.effective_weight // -1)
         ] | @tsv
     ' 2>/dev/null)
 
@@ -168,7 +173,7 @@ process_wg_peer() {
         return 0
     fi
 
-    printf '%s\n' "$ENDPOINT_ROWS" | while IFS='	' read -r ENDPOINT DIRECTION RTT_MS STATE LAST_RX_AGO_SEC AVG_LOSS_PER_1000 TX_RANK RX_BYTES TX_BYTES; do
+    printf '%s\n' "$ENDPOINT_ROWS" | while IFS='	' read -r ENDPOINT DIRECTION RTT_MS STATE LAST_RX_AGO_SEC AVG_LOSS_PER_1000 TX_RANK RX_BYTES TX_BYTES EFFECTIVE_WEIGHT; do
         report_endpoint_metrics \
             "$ENDPOINT" \
             "$DIRECTION" \
@@ -178,7 +183,8 @@ process_wg_peer() {
             "$AVG_LOSS_PER_1000" \
             "$TX_RANK" \
             "$RX_BYTES" \
-            "$TX_BYTES"
+            "$TX_BYTES" \
+            "$EFFECTIVE_WEIGHT"
     done
 }
 

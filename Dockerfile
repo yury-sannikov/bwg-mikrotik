@@ -117,3 +117,5 @@ CMD ["/sbin/init"]
 
 # iperf3 -c 10.100.3.1 -b 100M -u
 # iperf3 -c 10.100.3.1 -b 100M -p 8
+# speedtest-cli --server 69306
+# iperf3 --bind-dev wg0 -s
