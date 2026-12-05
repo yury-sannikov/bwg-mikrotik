@@ -81,6 +81,8 @@ direction_to_metric() {
 
 endpoint_to_metric_token() {
     ENDPOINT_STR=$1
+    # Local socket. Stable across masquerade / rebinding of the peer's source port.
+    BIND_PORT_OVERRIDE=$2
 
     if [ -z "$ENDPOINT_STR" ] || [ "$ENDPOINT_STR" = "null" ]; then
         echo "unknown_0"
@@ -105,7 +107,11 @@ endpoint_to_metric_token() {
         HOST_TOKEN=$(echo "$HOST" | tr '.' '_' | tr -cd 'A-Za-z0-9_')
     fi
 
-    PORT_TOKEN=$(echo "$PORT" | tr -cd '0-9')
+    if echo "${BIND_PORT_OVERRIDE:-}" | grep -Eq '^[0-9]+$' && [ "$BIND_PORT_OVERRIDE" -gt 0 ]; then
+        PORT_TOKEN=$BIND_PORT_OVERRIDE
+    else
+        PORT_TOKEN=$(echo "$PORT" | tr -cd '0-9')
+    fi
     [ -n "$HOST_TOKEN" ] || HOST_TOKEN="unknown"
     [ -n "$PORT_TOKEN" ] || PORT_TOKEN="0"
     echo "${HOST_TOKEN}_${PORT_TOKEN}"
@@ -122,21 +128,33 @@ report_endpoint_metrics() {
     RX_BYTES=$8
     TX_BYTES=$9
     EFFECTIVE_WEIGHT=${10}
+    BIND_PORT=${11}
 
     DIR=$(direction_to_metric "$DIRECTION_RAW")
-    EP_TOKEN=$(endpoint_to_metric_token "$ENDPOINT")
+    # Initiators are named by the configured destination port. Only a
+    # responder's remote port is the peer's source port, which NAT can change.
+    if [ "$DIRECTION_RAW" = "responder" ]; then
+        EP_TOKEN=$(endpoint_to_metric_token "$ENDPOINT" "$BIND_PORT")
+    else
+        EP_TOKEN=$(endpoint_to_metric_token "$ENDPOINT")
+    fi
     METRIC_STEM="${MON_WG_INTERFACE}_uplink_${DIR}_${EP_TOKEN}"
+    EP_ATTRS="\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
+    if echo "${BIND_PORT:-}" | grep -Eq '^[0-9]+$' && [ "$BIND_PORT" -gt 0 ]; then
+        EP_ATTRS="$EP_ATTRS,\"bind_port\":${BIND_PORT}"
+    fi
+    MEASURE_ATTRS="\"state_class\":\"measurement\",${EP_ATTRS}"
 
-    log "reporting ${METRIC_STEM}"
-    report_metric "$RTT_MS" "${MON_BASE_NAME}_${METRIC_STEM}_rtt_ms" "${METRIC_STEM} RTT" "ms" "\"state_class\":\"measurement\",\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
-    report_metric "$STATE" "${MON_BASE_NAME}_${METRIC_STEM}_state" "${METRIC_STEM} State" "" "\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
-    report_metric "$LAST_RX_AGO_SEC" "${MON_BASE_NAME}_${METRIC_STEM}_last_rx_ago_sec" "${METRIC_STEM} Last RX Ago" "s" "\"state_class\":\"measurement\",\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
-    report_metric "$AVG_LOSS_PER_1000" "${MON_BASE_NAME}_${METRIC_STEM}_avg_loss_per_1000" "${METRIC_STEM} Average Loss" "" "\"state_class\":\"measurement\",\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
-    report_metric "$TX_RANK" "${MON_BASE_NAME}_${METRIC_STEM}_tx_rank" "${METRIC_STEM} TX Rank" "" "\"state_class\":\"measurement\",\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
-    report_metric "$RX_BYTES" "${MON_BASE_NAME}_${METRIC_STEM}_rx_bytes" "${METRIC_STEM} RX Bytes" "B" "\"state_class\":\"measurement\",\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
-    report_metric "$TX_BYTES" "${MON_BASE_NAME}_${METRIC_STEM}_tx_bytes" "${METRIC_STEM} TX Bytes" "B" "\"state_class\":\"measurement\",\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
+    log "reporting ${METRIC_STEM} (${ENDPOINT}, bind ${BIND_PORT:-none})"
+    report_metric "$RTT_MS" "${MON_BASE_NAME}_${METRIC_STEM}_rtt_ms" "${METRIC_STEM} RTT" "ms" "$MEASURE_ATTRS"
+    report_metric "$STATE" "${MON_BASE_NAME}_${METRIC_STEM}_state" "${METRIC_STEM} State" "" "$EP_ATTRS"
+    report_metric "$LAST_RX_AGO_SEC" "${MON_BASE_NAME}_${METRIC_STEM}_last_rx_ago_sec" "${METRIC_STEM} Last RX Ago" "s" "$MEASURE_ATTRS"
+    report_metric "$AVG_LOSS_PER_1000" "${MON_BASE_NAME}_${METRIC_STEM}_avg_loss_per_1000" "${METRIC_STEM} Average Loss" "" "$MEASURE_ATTRS"
+    report_metric "$TX_RANK" "${MON_BASE_NAME}_${METRIC_STEM}_tx_rank" "${METRIC_STEM} TX Rank" "" "$MEASURE_ATTRS"
+    report_metric "$RX_BYTES" "${MON_BASE_NAME}_${METRIC_STEM}_rx_bytes" "${METRIC_STEM} RX Bytes" "B" "$MEASURE_ATTRS"
+    report_metric "$TX_BYTES" "${MON_BASE_NAME}_${METRIC_STEM}_tx_bytes" "${METRIC_STEM} TX Bytes" "B" "$MEASURE_ATTRS"
     if [ "$EFFECTIVE_WEIGHT" != "-1" ]; then
-        report_metric "$EFFECTIVE_WEIGHT" "${MON_BASE_NAME}_${METRIC_STEM}_effective_weight" "${METRIC_STEM} Effective Weight" "" "\"state_class\":\"measurement\",\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
+        report_metric "$EFFECTIVE_WEIGHT" "${MON_BASE_NAME}_${METRIC_STEM}_effective_weight" "${METRIC_STEM} Effective Weight" "" "$MEASURE_ATTRS"
     fi
 }
 
@@ -164,7 +182,8 @@ process_wg_peer() {
           (.tx_rank // -1),
           (.rx_bytes // -1),
           (.tx_bytes // -1),
-          (.effective_weight // -1)
+          (.effective_weight // -1),
+          (if .bind_port == null then -1 else .bind_port end)
         ] | @tsv
     ' 2>/dev/null)
 
@@ -173,7 +192,36 @@ process_wg_peer() {
         return 0
     fi
 
-    printf '%s\n' "$ENDPOINT_ROWS" | while IFS='	' read -r ENDPOINT DIRECTION RTT_MS STATE LAST_RX_AGO_SEC AVG_LOSS_PER_1000 TX_RANK RX_BYTES TX_BYTES EFFECTIVE_WEIGHT; do
+    # Responders are named by local bind port, not the peer source port. Several
+    # endpoint objects can share one socket after a source-port change; keep
+    # the freshest RX, and prefer green when ages match, so a stale object
+    # does not create another sensor or overwrite the live one.
+    RANKED=$(printf '%s\n' "$ENDPOINT_ROWS" | while IFS='	' read -r ENDPOINT DIRECTION RTT_MS STATE LAST_RX_AGO_SEC AVG_LOSS_PER_1000 TX_RANK RX_BYTES TX_BYTES EFFECTIVE_WEIGHT BIND_PORT; do
+        [ -n "$ENDPOINT" ] || continue
+        if [ "$DIRECTION" = "responder" ]; then
+            KEY=$(endpoint_to_metric_token "$ENDPOINT" "$BIND_PORT")
+        else
+            KEY=$(endpoint_to_metric_token "$ENDPOINT")
+        fi
+        if echo "$LAST_RX_AGO_SEC" | grep -Eq '^[0-9]+$'; then
+            RX_SORT=$LAST_RX_AGO_SEC
+        else
+            RX_SORT=999999
+        fi
+        if [ "$STATE" = "green" ]; then
+            STATE_SORT=0
+        else
+            STATE_SORT=1
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$KEY" "$RX_SORT" "$STATE_SORT" \
+            "$ENDPOINT" "$DIRECTION" "$RTT_MS" "$STATE" "$LAST_RX_AGO_SEC" \
+            "$AVG_LOSS_PER_1000" "$TX_RANK" "$RX_BYTES" "$TX_BYTES" \
+            "$EFFECTIVE_WEIGHT" "$BIND_PORT"
+    done | sort -t '	' -k1,1 -k2,2n -k3,3n | awk -F '\t' '!seen[$1]++')
+
+    printf '%s\n' "$RANKED" | while IFS='	' read -r _KEY _RX_SORT _STATE_SORT ENDPOINT DIRECTION RTT_MS STATE LAST_RX_AGO_SEC AVG_LOSS_PER_1000 TX_RANK RX_BYTES TX_BYTES EFFECTIVE_WEIGHT BIND_PORT; do
+        [ -n "$ENDPOINT" ] || continue
         report_endpoint_metrics \
             "$ENDPOINT" \
             "$DIRECTION" \
@@ -184,7 +232,8 @@ process_wg_peer() {
             "$TX_RANK" \
             "$RX_BYTES" \
             "$TX_BYTES" \
-            "$EFFECTIVE_WEIGHT"
+            "$EFFECTIVE_WEIGHT" \
+            "$BIND_PORT"
     done
 }
 
