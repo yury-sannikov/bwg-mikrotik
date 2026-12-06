@@ -82,7 +82,7 @@ direction_to_metric() {
 endpoint_to_metric_token() {
     ENDPOINT_STR=$1
     # Local socket. Stable across masquerade / rebinding of the peer's source port.
-    BIND_PORT_OVERRIDE=$2
+    BIND_PORT_OVERRIDE=${2-}
 
     if [ -z "$ENDPOINT_STR" ] || [ "$ENDPOINT_STR" = "null" ]; then
         echo "unknown_0"
@@ -199,9 +199,9 @@ process_wg_peer() {
     RANKED=$(printf '%s\n' "$ENDPOINT_ROWS" | while IFS='	' read -r ENDPOINT DIRECTION RTT_MS STATE LAST_RX_AGO_SEC AVG_LOSS_PER_1000 TX_RANK RX_BYTES TX_BYTES EFFECTIVE_WEIGHT BIND_PORT; do
         [ -n "$ENDPOINT" ] || continue
         if [ "$DIRECTION" = "responder" ]; then
-            KEY=$(endpoint_to_metric_token "$ENDPOINT" "$BIND_PORT")
+            KEY="in_$(endpoint_to_metric_token "$ENDPOINT" "$BIND_PORT")"
         else
-            KEY=$(endpoint_to_metric_token "$ENDPOINT")
+            KEY="out_$(endpoint_to_metric_token "$ENDPOINT")"
         fi
         if echo "$LAST_RX_AGO_SEC" | grep -Eq '^[0-9]+$'; then
             RX_SORT=$LAST_RX_AGO_SEC
