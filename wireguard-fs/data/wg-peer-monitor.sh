@@ -79,44 +79,6 @@ direction_to_metric() {
     esac
 }
 
-endpoint_to_metric_token() {
-    ENDPOINT_STR=$1
-    # Local socket. Stable across masquerade / rebinding of the peer's source port.
-    BIND_PORT_OVERRIDE=${2-}
-
-    if [ -z "$ENDPOINT_STR" ] || [ "$ENDPOINT_STR" = "null" ]; then
-        echo "unknown_0"
-        return
-    fi
-
-    if [ "${ENDPOINT_STR#\[}" != "$ENDPOINT_STR" ]; then
-        HOST=$(echo "$ENDPOINT_STR" | sed -E 's/^\[([^]]+)\]:.*/\1/')
-        PORT=$(echo "$ENDPOINT_STR" | sed -E 's/^.*:([0-9]+)$/\1/')
-    else
-        HOST=${ENDPOINT_STR%:*}
-        PORT=${ENDPOINT_STR##*:}
-    fi
-
-    if echo "$HOST" | grep -q ':'; then
-        FIRST_HEXTET=$(echo "$HOST" | awk -F: '{for(i=1;i<=NF;i++) if($i!=""){print $i; exit}}')
-        LAST_HEXTET=$(echo "$HOST" | awk -F: '{for(i=NF;i>=1;i--) if($i!=""){print $i; exit}}')
-        HOST_CRC=$(printf '%s' "$HOST" | cksum | awk '{print $1}')
-        HOST_CRC_SHORT=$(printf '%s' "$HOST_CRC" | cut -c1-5)
-        HOST_TOKEN="v6_${FIRST_HEXTET}_${LAST_HEXTET}_${HOST_CRC_SHORT}"
-    else
-        HOST_TOKEN=$(echo "$HOST" | tr '.' '_' | tr -cd 'A-Za-z0-9_')
-    fi
-
-    if echo "${BIND_PORT_OVERRIDE:-}" | grep -Eq '^[0-9]+$' && [ "$BIND_PORT_OVERRIDE" -gt 0 ]; then
-        PORT_TOKEN=$BIND_PORT_OVERRIDE
-    else
-        PORT_TOKEN=$(echo "$PORT" | tr -cd '0-9')
-    fi
-    [ -n "$HOST_TOKEN" ] || HOST_TOKEN="unknown"
-    [ -n "$PORT_TOKEN" ] || PORT_TOKEN="0"
-    echo "${HOST_TOKEN}_${PORT_TOKEN}"
-}
-
 report_endpoint_metrics() {
     ENDPOINT=$1
     DIRECTION_RAW=$2
@@ -129,16 +91,9 @@ report_endpoint_metrics() {
     TX_BYTES=$9
     EFFECTIVE_WEIGHT=${10}
     BIND_PORT=${11}
+    METRIC_STEM=${12}
 
     DIR=$(direction_to_metric "$DIRECTION_RAW")
-    # Initiators are named by the configured destination port. Only a
-    # responder's remote port is the peer's source port, which NAT can change.
-    if [ "$DIRECTION_RAW" = "responder" ]; then
-        EP_TOKEN=$(endpoint_to_metric_token "$ENDPOINT" "$BIND_PORT")
-    else
-        EP_TOKEN=$(endpoint_to_metric_token "$ENDPOINT")
-    fi
-    METRIC_STEM="${MON_WG_INTERFACE}_uplink_${DIR}_${EP_TOKEN}"
     EP_ATTRS="\"endpoint\":\"${ENDPOINT}\",\"direction\":\"${DIR}\""
     if echo "${BIND_PORT:-}" | grep -Eq '^[0-9]+$' && [ "$BIND_PORT" -gt 0 ]; then
         EP_ATTRS="$EP_ATTRS,\"bind_port\":${BIND_PORT}"
@@ -183,7 +138,8 @@ process_wg_peer() {
           (.rx_bytes // -1),
           (.tx_bytes // -1),
           (.effective_weight // -1),
-          (if .bind_port == null then -1 else .bind_port end)
+          (if .bind_port == null then -1 else .bind_port end),
+          (if has("endpoint_metric") then (.endpoint_metric // "null") else "-" end)
         ] | @tsv
     ' 2>/dev/null)
 
@@ -192,17 +148,16 @@ process_wg_peer() {
         return 0
     fi
 
-    # Responders are named by local bind port, not the peer source port. Several
-    # endpoint objects can share one socket after a source-port change; keep
-    # the freshest RX, and prefer green when ages match, so a stale object
-    # does not create another sensor or overwrite the live one.
-    RANKED=$(printf '%s\n' "$ENDPOINT_ROWS" | while IFS='	' read -r ENDPOINT DIRECTION RTT_MS STATE LAST_RX_AGO_SEC AVG_LOSS_PER_1000 TX_RANK RX_BYTES TX_BYTES EFFECTIVE_WEIGHT BIND_PORT; do
+    # KEY is endpoint_metric. Missing, empty, or null: the path has no id yet
+    # (or this bwg does not emit the field), so the row is not posted. Several
+    # objects can carry one id; keep the freshest RX, and prefer green when
+    # ages match, so a stale object does not overwrite the live sensor.
+    RANKED=$(printf '%s\n' "$ENDPOINT_ROWS" | while IFS='	' read -r ENDPOINT DIRECTION RTT_MS STATE LAST_RX_AGO_SEC AVG_LOSS_PER_1000 TX_RANK RX_BYTES TX_BYTES EFFECTIVE_WEIGHT BIND_PORT METRIC_ID; do
         [ -n "$ENDPOINT" ] || continue
-        if [ "$DIRECTION" = "responder" ]; then
-            KEY="in_$(endpoint_to_metric_token "$ENDPOINT" "$BIND_PORT")"
-        else
-            KEY="out_$(endpoint_to_metric_token "$ENDPOINT")"
+        if [ -z "$METRIC_ID" ] || [ "$METRIC_ID" = "null" ] || [ "$METRIC_ID" = "-" ]; then
+            continue
         fi
+        KEY=$METRIC_ID
         if echo "$LAST_RX_AGO_SEC" | grep -Eq '^[0-9]+$'; then
             RX_SORT=$LAST_RX_AGO_SEC
         else
@@ -233,7 +188,8 @@ process_wg_peer() {
             "$RX_BYTES" \
             "$TX_BYTES" \
             "$EFFECTIVE_WEIGHT" \
-            "$BIND_PORT"
+            "$BIND_PORT" \
+            "$_KEY"
     done
 }
 
